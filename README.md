@@ -3,7 +3,7 @@ Umbra is a privacy focused user friendly OS built for GLiNet routers due inheren
 
 A simple travel-router system for the GL.iNet Slate 7 (GL-BE3600). It replaces GL.iNet's firmware with OpenWrt and adds a phone-friendly interface.
 
-**Status: 0.1, untested on hardware.** The router code passes tests against simulated OpenWrt commands. No image has been built or flashed yet. Do not rely on it for safety until the checks below pass on your router.
+**Status: 0.1, untested on hardware.** The router code passes tests against simulated OpenWrt commands. The firmware now builds on GitHub, but no image has been flashed yet. Do not rely on it for safety until the checks below pass on your router.
 
 ## What it does
 
