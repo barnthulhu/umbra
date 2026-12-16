@@ -1,0 +1,301 @@
+#!/bin/sh
+# rpcd plugin: the only privileged entry point used by the Umbra interface.
+. "${UM_CORE:-/usr/lib/umbra/core.sh}"
+. "${UM_JSHN:-/usr/share/libubox/jshn.sh}"
+umask 077
+mkdir -p "$UM_RUN"
+
+ok() { json_init; json_add_boolean ok 1; json_dump; }
+fail() { json_init; json_add_boolean ok 0; json_add_string error "$1"; json_dump; exit 0; }
+
+# Runs a function after the reply is sent, since applying it may drop the connection.
+later() { ( sleep 1; "$@" ) </dev/null >/dev/null 2>&1 & }
+
+ap_write() { # ssid key
+	local r
+	for r in $(um_radios); do
+		uci -q delete "wireless.default_$r"
+		uci set "wireless.$r.disabled=0"
+		uci set "wireless.um_ap_$r=wifi-iface"
+		uci set "wireless.um_ap_$r.device=$r"
+		uci set "wireless.um_ap_$r.network=lan"
+		uci set "wireless.um_ap_$r.mode=ap"
+		uci set "wireless.um_ap_$r.ssid=$1"
+		uci set "wireless.um_ap_$r.encryption=sae-mixed"
+		uci set "wireless.um_ap_$r.key=$2"
+	done
+	uci commit wireless
+}
+
+ap_args() {
+	json_get_var ssid ssid
+	json_get_var key key
+	um_ssid_ok "$ssid" || fail 'Use a network name of 1 to 32 characters.'
+	um_wifi_key_ok "$key" || fail 'Use a Wi-Fi password of 8 to 63 characters.'
+}
+
+join_watch() { # attempt-id
+	local n=0
+	wifi reload
+	while [ "$n" -lt "$UM_JOIN_SECS" ]; do
+		sleep 3
+		n=$((n + 3))
+		[ "$(cat "$UM_RUN/join_id")" = "$1" ] || return
+		if [ "$n" -ge 6 ] && um_iface_up wwan; then echo joined >"$UM_RUN/join"; return; fi
+	done
+	# A failed uplink can hold its radio's own network down, so switch it off.
+	uci set wireless.um_sta.disabled=1
+	uci commit wireless
+	wifi reload
+	echo failed >"$UM_RUN/join"
+}
+
+portal_timer() { # window-id
+	sleep "$UM_PORTAL_SECS"
+	[ "$(sed -n 2p "$UM_RUN/portal" 2>/dev/null)" = "$1" ] && um_portal_close
+}
+
+portal_open() { # window-id
+	[ "$(uci -q get umbra.main.vpn)" = 1 ] && ifdown wgvpn
+	um_apply
+	portal_timer "$1"
+}
+
+vpn_apply() { # on|off
+	if [ "$1" = 1 ]; then
+		um_apply # close the direct route first
+		/etc/init.d/network reload
+		ifup wgvpn
+	else
+		ifdown wgvpn
+		/etc/init.d/network reload
+		um_apply
+	fi
+}
+
+m_status() {
+	local r kind=none v hs now exp conf imported=0 up=0 age=-1
+	for v in wan:cable usbwan:usb wwan:wifi; do
+		if um_iface_up "${v%%:*}"; then kind=${v#*:}; break; fi
+	done
+	conf=$(uci -q get umbra.main.configured)
+	now=$(date +%s)
+	if uci -q get network.um_peer >/dev/null; then
+		imported=1
+		hs=$(wg show wgvpn latest-handshakes 2>/dev/null | awk '{print $2; exit}')
+		if [ "${hs:-0}" -gt 0 ]; then
+			age=$((now - hs))
+			[ "$age" -lt 180 ] && up=1
+		fi
+	fi
+	set -- $(um_radios)
+	json_init
+	json_add_boolean ok 1
+	json_add_boolean configured "${conf:-0}"
+	json_add_string uplink "$kind"
+	json_add_string uplink_ssid "$(uci -q get wireless.um_sta.ssid)"
+	json_add_string join "$(cat "$UM_RUN/join" 2>/dev/null)"
+	json_add_string ssid "$(uci -q get "wireless.um_ap_$1.ssid")"
+	json_add_string country "$(uci -q get "wireless.$1.country")"
+	json_add_boolean vpn_imported "$imported"
+	json_add_boolean vpn_on "$(uci -q get umbra.main.vpn)"
+	json_add_boolean vpn_up "$up"
+	json_add_int vpn_age "$age"
+	json_add_string vpn_server "$(uci -q get network.um_peer.endpoint_host)"
+	exp=$(sed -n 1p "$UM_RUN/portal" 2>/dev/null)
+	json_add_int portal_left "$([ "${exp:-0}" -gt "$now" ] && echo $((exp - now)) || echo 0)"
+	json_add_array radios
+	for r in "$@"; do
+		json_add_object ''
+		json_add_string name "$r"
+		json_add_string band "$(uci -q get "wireless.$r.band")"
+		json_close_object
+	done
+	json_close_array
+	json_dump
+}
+
+m_devices() {
+	local exp mac ip name rest
+	json_init
+	json_add_boolean ok 1
+	json_add_array devices
+	if [ -f "${UM_LEASES:-/tmp/dhcp.leases}" ]; then
+		while read -r exp mac ip name rest; do
+			um_is_ip4 "$ip" || continue
+			json_add_object ''
+			json_add_string name "$name"
+			json_add_string ip "$ip"
+			json_add_string mac "$mac"
+			json_close_object
+		done <"${UM_LEASES:-/tmp/dhcp.leases}"
+	fi
+	json_close_array
+	json_dump
+}
+
+m_check() {
+	local body state=offline
+	if body=$(uclient-fetch -q -T 6 -O - http://detectportal.firefox.com/success.txt 2>/dev/null); then
+		[ "$body" = success ] && state=online || state=portal
+	fi
+	json_init
+	json_add_boolean ok 1
+	json_add_string state "$state"
+	json_dump
+}
+
+m_setup() {
+	local password ssid key
+	[ "$(uci -q get umbra.main.configured)" = 1 ] && fail 'This router is already set up.'
+	json_get_var password password
+	[ "$(printf '%s' "$password" | wc -c)" -ge 10 ] && ! um_has_ctrl "$password" || fail 'Use an admin password of at least 10 characters.'
+	ap_args
+	[ "$password" = "$key" ] && fail 'Use different passwords for admin and Wi-Fi.'
+	[ -n "$(um_radios)" ] || fail 'No Wi-Fi radios were found. Wait a minute and try again.'
+	printf '%s\n%s\n' "$password" "$password" | passwd root >/dev/null 2>&1 || fail 'The admin password could not be saved.'
+	ap_write "$ssid" "$key"
+	uci set umbra.main.configured=1
+	uci commit umbra
+	later wifi reload
+	ok
+}
+
+m_wifi_set() {
+	local ssid key
+	ap_args
+	ap_write "$ssid" "$key"
+	later wifi reload
+	ok
+}
+
+m_country_set() {
+	local country r
+	json_get_var country country
+	echo "$country" | grep -qE '^[A-Z]{2}$' || fail 'Use a two-letter country code, such as US.'
+	for r in $(um_radios); do uci set "wireless.$r.country=$country"; done
+	uci commit wireless
+	later wifi reload
+	ok
+}
+
+m_join() {
+	local radio ssid key enc private id
+	json_get_var radio radio
+	json_get_var ssid ssid
+	json_get_var key key
+	json_get_var enc encryption
+	json_get_var private private_mac
+	um_radios | grep -qxF -- "$radio" || fail 'That radio does not exist.'
+	um_ssid_ok "$ssid" || fail 'That network name is not supported.'
+	case "$enc" in
+		none) key='' ;;
+		psk2|sae|sae-mixed) um_wifi_key_ok "$key" || fail 'Wi-Fi passwords are 8 to 63 characters.' ;;
+		*) fail 'That kind of Wi-Fi security is not supported yet.' ;;
+	esac
+	uci -q delete wireless.um_sta
+	uci set wireless.um_sta=wifi-iface
+	uci set "wireless.um_sta.device=$radio"
+	uci set wireless.um_sta.mode=sta
+	uci set wireless.um_sta.network=wwan
+	uci set "wireless.um_sta.ssid=$ssid"
+	uci set "wireless.um_sta.encryption=$enc"
+	[ -n "$key" ] && uci set "wireless.um_sta.key=$key"
+	# 02 marks the address as locally assigned.
+	[ "$private" = 1 ] && uci set "wireless.um_sta.macaddr=02$(hexdump -n 5 -e '5/1 ":%02x"' /dev/urandom)"
+	uci commit wireless
+	id=$(date +%s)$$
+	echo "$id" >"$UM_RUN/join_id"
+	echo joining >"$UM_RUN/join"
+	later join_watch "$id"
+	ok
+}
+
+m_leave() {
+	uci -q delete wireless.um_sta
+	uci commit wireless
+	rm -f "$UM_RUN/join"
+	echo none >"$UM_RUN/join_id"
+	later wifi reload
+	ok
+}
+
+m_vpn_import() {
+	local config a
+	json_get_var config config
+	[ "$(printf '%s' "$config" | wc -c)" -le 8192 ] || fail 'That file is too large to be a WireGuard file.'
+	[ "$(uci -q get umbra.main.vpn)" = 1 ] && fail 'Turn the VPN off before replacing it.'
+	um_wg_parse "$config" || fail "$WG_ERR"
+	uci -q delete network.wgvpn
+	uci -q delete network.um_peer
+	uci set network.wgvpn=interface
+	uci set network.wgvpn.proto=wireguard
+	uci set network.wgvpn.auto=0
+	uci set network.wgvpn.metric=5
+	uci set "network.wgvpn.private_key=$WG_PRIV"
+	[ -n "$WG_MTU" ] && uci set "network.wgvpn.mtu=$WG_MTU"
+	for a in $WG_ADDR; do uci add_list "network.wgvpn.addresses=$a"; done
+	uci set network.um_peer=wireguard_wgvpn
+	uci set "network.um_peer.public_key=$WG_PUB"
+	[ -n "$WG_PSK" ] && uci set "network.um_peer.preshared_key=$WG_PSK"
+	for a in $WG_ALLOWED; do uci add_list "network.um_peer.allowed_ips=$a"; done
+	uci set network.um_peer.route_allowed_ips=1
+	uci set "network.um_peer.endpoint_host=$WG_HOST"
+	uci set "network.um_peer.endpoint_port=$WG_PORT"
+	uci set "network.um_peer.persistent_keepalive=$WG_KEEP"
+	uci set "umbra.main.vpn_dns=$WG_DNS"
+	uci commit network
+	uci commit umbra
+	ok
+}
+
+m_vpn_remove() {
+	[ "$(uci -q get umbra.main.vpn)" = 1 ] && fail 'Turn the VPN off before removing it.'
+	uci -q delete network.wgvpn
+	uci -q delete network.um_peer
+	uci commit network
+	later /etc/init.d/network reload
+	ok
+}
+
+m_vpn_set() {
+	local enabled
+	json_get_var enabled enabled
+	[ "$enabled" = 1 ] || enabled=0
+	uci -q get network.um_peer >/dev/null || fail 'Add a VPN file first.'
+	[ -n "$(uci -q get umbra.main.portal_ip)" ] && fail 'Finish the hotel sign-in first.'
+	uci set "umbra.main.vpn=$enabled"
+	uci set "network.wgvpn.auto=$enabled"
+	uci commit umbra
+	uci commit network
+	later vpn_apply "$enabled"
+	ok
+}
+
+m_portal_start() {
+	local ip id
+	json_get_var ip ip
+	um_is_ip4 "$ip" && [ "${ip%.*}" = "$UM_LAN" ] || fail 'Open this page from a device connected to the router.'
+	[ -z "$(uci -q get umbra.main.portal_ip)" ] || fail 'A sign-in window is already open.'
+	id=$(date +%s)$$
+	uci set "umbra.main.portal_ip=$ip"
+	uci commit umbra
+	printf '%s\n%s\n' "$(($(date +%s) + UM_PORTAL_SECS))" "$id" >"$UM_RUN/portal"
+	later portal_open "$id"
+	ok
+}
+
+m_portal_stop() { later um_portal_close; ok; }
+
+case "$1" in
+	list)
+		echo '{"status":{},"devices":{},"check":{},"setup":{"password":"","ssid":"","key":""},"wifi_set":{"ssid":"","key":""},"country_set":{"country":""},"join":{"radio":"","ssid":"","key":"","encryption":"","private_mac":true},"leave":{},"vpn_import":{"config":""},"vpn_remove":{},"vpn_set":{"enabled":true},"portal_start":{"ip":""},"portal_stop":{}}'
+		;;
+	call)
+		read -r input
+		json_load "${input:-{\}}" 2>/dev/null
+		case "$2" in
+			status|devices|check|setup|wifi_set|country_set|join|leave|vpn_import|vpn_remove|vpn_set|portal_start|portal_stop) "m_$2" ;;
+		esac
+		;;
+esac

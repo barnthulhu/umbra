@@ -1,0 +1,5 @@
+config umbra 'main'
+	option initialised '0'
+	option configured '0'
+	option vpn '0'
+	option portal_ip ''

@@ -1,0 +1,56 @@
+#!/bin/sh
+# One-time secure defaults. Skipped on upgrades that keep settings.
+[ "$(uci -q get umbra.main.initialised)" = 1 ] && exit 0
+. /usr/lib/umbra/core.sh
+
+uci set system.@system[0].hostname='umbra'
+
+# An unusual LAN range, so it rarely clashes with hotel networks.
+uci -q delete network.lan.ipaddr
+uci -q delete network.lan.netmask
+uci set network.lan.ipaddr="$UM_LAN.1"
+uci set network.lan.netmask='255.255.255.0'
+
+# Uplinks, in priority order: cable, USB, Wi-Fi. The tunnel beats all of them.
+uci set network.wan.metric='20'
+uci -q set network.wan6.metric='20'
+uci set network.usbwan=interface
+uci set network.usbwan.proto='dhcp'
+uci set network.usbwan.device='usb0'
+uci set network.usbwan.metric='30'
+uci set network.wwan=interface
+uci set network.wwan.proto='dhcp'
+uci set network.wwan.metric='40'
+
+i=0
+while uci -q get "firewall.@zone[$i]" >/dev/null; do
+	if [ "$(uci -q get "firewall.@zone[$i].name")" = wan ]; then
+		uci add_list "firewall.@zone[$i].network=usbwan"
+		uci add_list "firewall.@zone[$i].network=wwan"
+	fi
+	i=$((i + 1))
+done
+
+# Replace the anonymous lan->wan rule with named ones the kill switch can control.
+while uci -q delete firewall.@forwarding[0]; do :; done
+uci set firewall.um_lan_wan=forwarding
+uci set firewall.um_lan_wan.src='lan'
+uci set firewall.um_lan_wan.dest='wan'
+uci set firewall.um_vpn=zone
+uci set firewall.um_vpn.name='vpn'
+uci set firewall.um_vpn.input='REJECT'
+uci set firewall.um_vpn.output='ACCEPT'
+uci set firewall.um_vpn.forward='REJECT'
+uci set firewall.um_vpn.masq='1'
+uci set firewall.um_vpn.mtu_fix='1'
+uci add_list firewall.um_vpn.network='wgvpn'
+uci set firewall.um_lan_vpn=forwarding
+uci set firewall.um_lan_vpn.src='lan'
+uci set firewall.um_lan_vpn.dest='vpn'
+
+uci set uhttpd.main.index_page='umbra.html'
+uci set uhttpd.main.redirect_https='1'
+uci set umbra.main.initialised='1'
+um_policy
+uci commit
+exit 0

@@ -1,0 +1,13 @@
+#!/bin/sh /etc/rc.common
+# Runs before dnsmasq and the firewall (19): a power cut during hotel sign-in
+# must never leave the VPN bypass open.
+START=15
+
+boot() {
+	. /usr/lib/umbra/core.sh
+	uci -q set umbra.main.portal_ip=''
+	uci commit umbra
+	um_policy
+}
+
+start() { :; }

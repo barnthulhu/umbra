@@ -1,0 +1,18 @@
+{
+	"umbra": {
+		"description": "Umbra travel interface",
+		"read": {
+			"ubus": {
+				"umbra": [ "status", "devices", "check" ],
+				"iwinfo": [ "scan" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"umbra": [ "setup", "wifi_set", "country_set", "join", "leave",
+					"vpn_import", "vpn_remove", "vpn_set",
+					"portal_start", "portal_stop" ]
+			}
+		}
+	}
+}
